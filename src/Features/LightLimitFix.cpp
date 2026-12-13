@@ -17,6 +17,7 @@
 
 #include <bit>
 #include <numbers>
+#include <cstdint>
 
 #define I18N_KEY_PREFIX "feature.light_limit_fix."
 
@@ -589,9 +590,26 @@ float LightLimitFix::GetAttenuation(const float distance, const float radius, co
 
 float LightLimitFix::BSLight_GetLuminance::thunk(RE::BSLight* bsLight, RE::NiPoint3* targetPosition, RE::NiLight* refLight)
 {
-	auto* niLight = bsLight->light.get();
-	if (!niLight)
-		return func(bsLight, targetPosition, refLight);
+		// A null NiLight makes RuntimeLightDataExt::Get() resolve to the
+	// runtime-data offset itself (0x110 on SE/AE), so validate every
+	// pointer this hook dereferences before touching it. Returning 0
+	// (no contribution) is safe here; forwarding an invalid bsLight or
+	// niLight to the original function would dereference it there instead.
+	constexpr auto isPlausible = [](const void* ptr, std::uintptr_t alignment) {
+		const auto address = reinterpret_cast<std::uintptr_t>(ptr);
+		return address >= 0x10000 && (address & (alignment - 1)) == 0;
+	};
+
+	if (!isPlausible(bsLight, alignof(RE::BSLight)) || !isPlausible(targetPosition, alignof(RE::NiPoint3)))
+		return 0.0f;
+
+	// Hold a reference for the duration of the call so the NiLight cannot
+	// be destroyed by a concurrent scene-graph update while we read it.
+	const RE::NiPointer<RE::NiLight> niLightPtr = bsLight->light;
+	auto* niLight = niLightPtr.get();
+	if (!isPlausible(niLight, alignof(RE::NiLight)))
+		return 0.0f;
+
 
 	const auto runtimeData = LLFCommon::RuntimeLightDataExt::Get(niLight);
 
