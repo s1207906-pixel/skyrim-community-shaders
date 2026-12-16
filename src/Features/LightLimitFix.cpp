@@ -598,8 +598,11 @@ float LightLimitFix::BSLight_GetLuminance::thunk(RE::BSLight* bsLight, RE::NiPoi
 	constexpr auto isPlausible = [](const void* ptr, std::uintptr_t alignment) {
 		const auto address = reinterpret_cast<std::uintptr_t>(ptr);
 		// Reject null/low addresses, non-canonical user-mode addresses,
-		// and misaligned values left behind in freed memory.
-		return address >= 0x10000 && address < 0x0000800000000000ULL && (address & (alignment - 1)) == 0;
+		// and misaligned values left behind in freed memory. The 4 GiB
+		// floor also rejects float bit patterns (e.g. 1.0f = 0x3F800000)
+		// overwriting the pointer; live heap objects in this process
+		// sit well above it.
+		return address >= 0x100000000ULL && address < 0x0000800000000000ULL && (address & (alignment - 1)) == 0;
 	};
 
 	if (!isPlausible(bsLight, alignof(RE::BSLight)) || !isPlausible(targetPosition, alignof(RE::NiPoint3)))
@@ -612,9 +615,18 @@ float LightLimitFix::BSLight_GetLuminance::thunk(RE::BSLight* bsLight, RE::NiPoi
 	if (!isPlausible(niLight, alignof(RE::NiLight)))
 		return 0.0f;
 
+	// A stale-but-readable NiLight passes range checks; its vtable must
+	// still point inside the game executable image.
+	static const auto exeBase = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+	const auto vtable = *reinterpret_cast<const std::uintptr_t*>(niLight);
+	if (vtable < exeBase || vtable >= exeBase + 0x3000000ULL)
+		return 0.0f;
+
 	// Hold a reference for the duration of the call so the NiLight cannot
 	// be destroyed by a concurrent scene-graph update while we read it.
 	const RE::NiPointer<RE::NiLight> niLightPtr(niLight);
+
+
 
 
 	const auto runtimeData = LLFCommon::RuntimeLightDataExt::Get(niLight);
