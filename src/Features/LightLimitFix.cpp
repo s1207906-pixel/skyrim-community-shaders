@@ -16,6 +16,7 @@
 #include "Utils/Logging.h"
 
 #include <bit>
+#include <cstdint>
 #include <numbers>
 
 #define I18N_KEY_PREFIX "feature.light_limit_fix."
@@ -589,9 +590,41 @@ float LightLimitFix::GetAttenuation(const float distance, const float radius, co
 
 float LightLimitFix::BSLight_GetLuminance::thunk(RE::BSLight* bsLight, RE::NiPoint3* targetPosition, RE::NiLight* refLight)
 {
+	// Validate every pointer before dereferencing it. The 4 GiB floor also
+	// rejects float bit patterns (for example 1.0f = 0x3F800000) that have
+	// overwritten a pointer; live heap objects in this process sit above it.
+	constexpr auto isPlausible = [](const void* ptr, std::uintptr_t alignment) {
+		const auto address = reinterpret_cast<std::uintptr_t>(ptr);
+		return address >= 0x100000000ULL && address < 0x0000800000000000ULL && (address & (alignment - 1)) == 0;
+	};
+
+	if (!isPlausible(bsLight, alignof(RE::BSLight)) || !isPlausible(targetPosition, alignof(RE::NiPoint3)))
+		return 0.0f;
+
+	// Validate the raw pointer before constructing a NiPointer: copying
+	// bsLight->light increments the refcount and crashes on garbage values.
 	auto* niLight = bsLight->light.get();
-	if (!niLight)
-		return func(bsLight, targetPosition, refLight);
+	if (!isPlausible(niLight, alignof(RE::NiLight)))
+		return 0.0f;
+
+	// Confirm the page containing the object is committed and readable
+	// before reading its vtable. Reject guard and no-access pages.
+	MEMORY_BASIC_INFORMATION mbi{};
+	if (VirtualQuery(niLight, &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.State != MEM_COMMIT ||
+		(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 ||
+		(mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0)
+		return 0.0f;
+
+	// A stale-but-readable NiLight can pass the checks above; its vtable
+	// must still point inside the game executable image.
+	static const auto exeBase = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+	const auto vtable = *reinterpret_cast<const std::uintptr_t*>(niLight);
+	if (vtable < exeBase || vtable >= exeBase + 0x3000000ULL)
+		return 0.0f;
+
+	// Hold a reference for the duration of the call so the NiLight cannot
+	// be destroyed by a concurrent scene-graph update while we read it.
+	const RE::NiPointer<RE::NiLight> niLightPtr(niLight);
 
 	const auto runtimeData = LLFCommon::RuntimeLightDataExt::Get(niLight);
 
