@@ -17,6 +17,7 @@
 #include "Utils/VersionedRelocation.h"
 
 #include <bit>
+#include <cstdint>
 #include <numbers>
 
 #define I18N_KEY_PREFIX "feature.light_limit_fix."
@@ -590,9 +591,34 @@ float LightLimitFix::GetAttenuation(const float distance, const float radius, co
 
 float LightLimitFix::BSLight_GetLuminance::thunk(RE::BSLight* bsLight, RE::NiPoint3* targetPosition, RE::NiLight* refLight)
 {
+	// Guard against invalid or stale pointers reaching this hook: dereferencing
+	// a bogus NiLight (or BSLight/target) crashes in RuntimeLightDataExt::Get.
+	const auto isPlausible = [](const void* ptr) {
+		const auto address = reinterpret_cast<std::uintptr_t>(ptr);
+		// 4GiB floor rejects null/small/garbage values, the ceiling is the
+		// canonical user-mode limit, and objects must be pointer-aligned.
+		return address >= 0x100000000ULL && address < 0x0000800000000000ULL && (address & (alignof(void*) - 1)) == 0;
+	};
+	if (!isPlausible(bsLight) || !isPlausible(targetPosition))
+		return 0.0f;
 	auto* niLight = bsLight->light.get();
 	if (!niLight)
 		return func(bsLight, targetPosition, refLight);
+	if (!isPlausible(niLight))
+		return 0.0f;
+	// Hold a strong reference so the light cannot be freed while we use it.
+	RE::NiPointer<RE::NiLight> niLightPtr(niLight);
+	// The object must live in committed, readable memory (not a guard or
+	// no-access page) before we read its vtable or any other member.
+	MEMORY_BASIC_INFORMATION mbi{};
+	if (!VirtualQuery(niLight, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 || (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0)
+		return 0.0f;
+	// A genuine NiLight vtable points into the main executable image;
+	// anything else means this is not (or no longer) a NiLight.
+	const auto exeBase = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+	const auto vtable = *reinterpret_cast<const std::uintptr_t*>(niLight);
+	if (!exeBase || vtable < exeBase || vtable >= exeBase + 0x3000000ULL)
+		return 0.0f;
 
 	const auto runtimeData = LLFCommon::RuntimeLightDataExt::Get(niLight);
 
